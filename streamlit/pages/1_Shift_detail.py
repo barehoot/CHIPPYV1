@@ -512,6 +512,19 @@ def _subject() -> str:
     return f"{fmt.name(s['BRAND'])} in {markets.get(s['MARKET_ID'], s['MARKET_ID'])} · {s['CATEGORY']}"
 
 
+def _ml_result(h: int) -> dict | None:
+    """The Snowflake ML forecast in the forecast module's result shape (first h weeks; 95% band only), or None."""
+    f = data.ml_share_forecast(s["MARKET_ID"], s["CATEGORY"], s["BRAND"])
+    if f.empty:
+        return None
+    f = f.assign(WEEK_END_DATE=pd.to_datetime(f.WEEK_END_DATE)).head(h)
+    frame = f[["WEEK_END_DATE", "MEAN", "LO95", "HI95"]].assign(LO80=float("nan"), HI80=float("nan"))
+    return {"model": "Snowflake ML", "forecast": frame, "mape_pct": f.MAPE_PCT.iloc[0], "mae_pts": f.MAE_PTS.iloc[0],
+            "holdout": data.cfg("FC_HOLDOUT_WEEKS") or 8,
+            "note": "SNOWFLAKE.ML.FORECAST, trained in Snowflake on weekly value share of every brand and market "
+                    "since 2020; 95% prediction interval."}
+
+
 def forecast_view() -> None:
     with nav.card("fc_controls"):
         nav.section("Future trends", f"{_subject()}. Model projections of the measured weekly history, not a plan or a target.")
@@ -519,10 +532,15 @@ def forecast_view() -> None:
         measure = c1.selectbox("Measure", list(MEASURES), key="fc_measure")
         h = c2.segmented_control("Horizon, weeks", [4, 8, 13], default=8, key="fc_h") or 8
         from sr_ui import forecast as _fc
-        models = c3.pills("Models", ["ARIMA", "SARIMA", "Holt-Winters", "TCN"], selection_mode="multi",
-                          default=["ARIMA", "SARIMA", "Holt-Winters"] + (["TCN"] if _fc.tcn_available() else []),
-                          key="fc_models", help=None if _fc.tcn_available() else
-                          "TCN needs PyTorch, which is not installed here; pick it to see why.") or []
+        ml_ok = measure == "Value share %" and hasattr(data, "ml_share_forecast")
+        names = (["Snowflake ML"] if ml_ok else []) + ["ARIMA", "SARIMA", "Holt-Winters", "TCN"]
+        models = c3.pills("Models", names, selection_mode="multi",
+                          default=(["Snowflake ML"] if ml_ok else []) + ["ARIMA", "SARIMA", "Holt-Winters"]
+                          + (["TCN"] if _fc.tcn_available() else []),
+                          key=f"fc_models_{int(ml_ok)}", help="Snowflake ML: SNOWFLAKE.ML.FORECAST trained in Snowflake on "
+                          "every brand and market since 2020 (value share only). The others are fitted here on this "
+                          "series alone." + ("" if _fc.tcn_available() else " TCN needs PyTorch, which is not installed "
+                                              "here; pick it to see why.")) or []
     if not models:
         _empty("Pick at least one model.")
         return
@@ -533,28 +551,45 @@ def forecast_view() -> None:
     except forecast.ForecastError as e:
         st.warning(str(e), icon=":material/warning:")
         return
+    local = [m for m in models if m != "Snowflake ML"]
     thinking = st.empty()
     nav.mascot("working", "Crunching the numbers…", "Fitting " + ", ".join(models) + ".", key="thinking_fc", container=thinking)
     try:
-        results, errors, bt = _forecast(tuple(y.index.astype(str)), tuple(y.to_numpy()), tuple(models), int(h))
+        results, errors, bt = (_forecast(tuple(y.index.astype(str)), tuple(y.to_numpy()), tuple(local), int(h))
+                               if local else ([], {}, None))
     finally:
         thinking.empty()                                         # never leave Chippy working after an error
+    if "Snowflake ML" in models:
+        ml = _ml_result(int(h))
+        if ml is None:
+            errors = {**errors, "Snowflake ML": "No Snowflake ML forecast for this brand and market yet: it is trained "
+                                                "by the weekly run (step FORECAST)."}
+        else:
+            results = [ml] + results
+            row = pd.DataFrame([{"MODEL": "Snowflake ML", "MAE": ml["mae_pts"], "RMSE": None, "MAPE": ml["mape_pct"],
+                                 "BEST": False, "NOTE": f"Snowflake holdout, last {ml['holdout']} weeks"}])
+            bt = row if bt is None or bt.empty else pd.concat([row, bt], ignore_index=True)
+            if bt.MAE.notna().any():
+                bt = bt.assign(BEST=bt.MAE == bt.MAE.min())
     _, title, f = MEASURES[measure]
     best = set(bt[bt.BEST].MODEL) if bt is not None and not bt.empty else set()
     lead = next((r for r in results if r["model"] in best), results[0] if results else None)
     if lead is not None:
         last = lead["forecast"].iloc[-1]
+        lo, hi, band = ((last.LO80, last.HI80, "80%") if pd.notna(last.LO80) else (last.LO95, last.HI95, "95%"))
         _say(f"{lead['model']}{' (lowest backtest error)' if lead['model'] in best else ''} projects "
-             f"{measure.lower()} at {last.MEAN:,.2f} in week {h} (80% band {last.LO80:,.2f} to {last.HI80:,.2f}), "
-             f"against {float(y.iloc[-1]):,.2f} in the latest week. A projection of the measured pattern, not a plan.")
-    if results:                                                  # each model's week-h value and 80% band, as returned
+             f"{measure.lower()} at {last.MEAN:,.2f} in week {h} ({band} band {lo:,.2f} to {hi:,.2f}), "
+             f"against {float(y.iloc[-1]):,.2f} in the latest week. A statistical forecast of the measured pattern, "
+             "not a plan.")
+    if results:                                                  # each model's week-h value and band, as returned
         cards = []
         for r in results:
             last = r["forecast"].iloc[-1]
             star = r["model"] in best
+            lo, hi, band = ((last.LO80, last.HI80, "80%") if pd.notna(last.LO80) else (last.LO95, last.HI95, "95%"))
             cards.append(f'<div class="sr-jbox{" ok" if star else ""}"><span class="k">{escape(r["model"])} · week {h}'
                          + (" · lowest backtest MAE" if star else "") + f'</span><b>{last.MEAN:,.2f}</b>'
-                         f'<span class="n">80%: {last.LO80:,.2f} to {last.HI80:,.2f}</span></div>')
+                         f'<span class="n">{band}: {lo:,.2f} to {hi:,.2f}</span></div>')
         st.markdown('<div class="sr-tiles">' + "".join(cards) + "</div>", unsafe_allow_html=True)
     with nav.card("fc_chart"):
         nav.section(f"Actual and projected {measure.lower().replace(' %', '')}", "Pick a model in the legend to focus it.")
@@ -590,8 +625,9 @@ def forecast_view() -> None:
             st.subheader("Models and limitations")
             for r in results:
                 last = r["forecast"].iloc[-1]
-                st.markdown(f"**{r['model']}** · week {h}: {last.MEAN:,.2f} (80% {last.LO80:,.2f} to {last.HI80:,.2f})")
-                st.caption(r["note"] + (f" AIC {r['aic']:,.1f}." if r["aic"] is not None else ""))
+                lo, hi, band = ((last.LO80, last.HI80, "80%") if pd.notna(last.LO80) else (last.LO95, last.HI95, "95%"))
+                st.markdown(f"**{r['model']}** · week {h}: {last.MEAN:,.2f} ({band} {lo:,.2f} to {hi:,.2f})")
+                st.caption(r["note"] + (f" AIC {r['aic']:,.1f}." if r.get("aic") is not None else ""))
             st.markdown('<div class="sr-explain">Forecasts extend the measured weekly pattern only. They do not know '
                         "about planned listings, price changes or promotions. A wide band means low certainty.</div>",
                         unsafe_allow_html=True)

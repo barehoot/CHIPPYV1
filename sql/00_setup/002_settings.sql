@@ -44,7 +44,10 @@ USING (
     ('TEAMS_ENABLED',        'false', 'Stretch: Teams webhook'),
     ('DISPLAY_ALIAS',        'false', 'Mask manufacturer and brand names in UI and briefs'),
     ('MAX_CREDITS_PER_RUN',  '5',     'Above this, ML and TOP_INSIGHTS steps are skipped'),
-    ('CURRENCY',             '"INR"', 'Display currency code for briefs and the app')
+    ('CURRENCY',             '"INR"', 'Display currency code for briefs and the app'),
+    ('FC_HORIZON_WEEKS',     '12',    'Snowflake ML share forecast horizon (weeks)'),
+    ('FC_INTERVAL',          '0.95',  'Prediction interval of the share forecast'),
+    ('FC_HOLDOUT_WEEKS',     '8',     'Weeks held out to score the forecast model (MAPE, MAE)')
 ) s
 ON t.SETTING_KEY = s.SETTING_KEY
 WHEN MATCHED AND TO_JSON(t.SETTING_VALUE) LIKE '%<%>%' THEN

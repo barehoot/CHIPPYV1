@@ -588,14 +588,28 @@ BEGIN
     IF (GET(r, 'status')::VARCHAR <> 'OK') THEN RETURN TO_JSON(OBJECT_INSERT(r, 'error', GET(r, 'status'))); END IF;
     mv := GET(r, 'value')::VARCHAR;
   END IF;
-  SELECT ARRAY_AGG(OBJECT_CONSTRUCT('brand', BRAND, 'market', MARKET_NAME, 'level', MARKET_LEVEL, 'signal', SIGNAL,
-                                    'latest_week', LATEST_WEEK, 'lever_latest', LEVER_LATEST, 'lever_l4w', LEVER_L4W,
-                                    'lever_chg_pct', 100 * LEVER_CHG, 'projected_share_pts', PROJECTED_SHARE_PTS,
-                                    'ml_confirmed', ML_CONFIRMED))
-           WITHIN GROUP (ORDER BY ABS(COALESCE(PROJECTED_SHARE_PTS, 0)) DESC)
+  SELECT ARRAY_AGG(OBJECT_CONSTRUCT('brand', e.BRAND, 'market', e.MARKET_NAME, 'level', e.MARKET_LEVEL, 'signal', e.SIGNAL,
+                                    'latest_week', e.LATEST_WEEK, 'lever_latest', e.LEVER_LATEST, 'lever_l4w', e.LEVER_L4W,
+                                    'lever_chg_pct', 100 * e.LEVER_CHG, 'projected_share_pts', e.PROJECTED_SHARE_PTS,
+                                    'ml_confirmed', e.ML_CONFIRMED,
+                                    'ml_forecast_next_4w_pct', 100 * f.NEXT4, 'ml_forecast_lower_pct', 100 * f.LO4,
+                                    'ml_forecast_upper_pct', 100 * f.HI4,
+                                    'ml_forecast_vs_last_4w_pts', 100 * (f.NEXT4 - a.LAST4),
+                                    'ml_holdout_mape_pct', 100 * f.MAPE))
+           WITHIN GROUP (ORDER BY ABS(COALESCE(100 * (f.NEXT4 - a.LAST4), e.PROJECTED_SHARE_PTS, 0)) DESC)
     INTO :sigs
-    FROM SR_DB.SEM.V_TOOL_EARLY_WARNING
-   WHERE (:bv IS NULL OR BRAND = :bv) AND (:mv IS NULL OR MARKET_ID = :mv);
+    FROM SR_DB.SEM.V_TOOL_EARLY_WARNING e
+    -- Snowflake ML forecast: average of the next 4 forecast weeks per brand x market
+    LEFT JOIN (SELECT MARKET_ID, BRAND, AVG(FORECAST) NEXT4, AVG(LOWER_BOUND) LO4, AVG(UPPER_BOUND) HI4, MAX(MAPE) MAPE
+               FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY MARKET_ID, BRAND ORDER BY WEEK_END_DATE) RN
+                     FROM SR_DB.SEM.V_TOOL_SHARE_FORECAST) WHERE RN <= 4 GROUP BY MARKET_ID, BRAND) f
+      ON f.MARKET_ID = e.MARKET_ID AND f.BRAND = e.BRAND
+    -- the last 4 actual weeks per brand x market
+    LEFT JOIN (SELECT MARKET_ID, BRAND, AVG(VALUE_SHARE) LAST4
+               FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY MARKET_ID, BRAND ORDER BY WEEK_END_DATE DESC) RN
+                     FROM SR_DB.SEM.V_TOOL_SHARE_RECENT) WHERE RN <= 4 GROUP BY MARKET_ID, BRAND) a
+      ON a.MARKET_ID = e.MARKET_ID AND a.BRAND = e.BRAND
+   WHERE (:bv IS NULL OR e.BRAND = :bv) AND (:mv IS NULL OR e.MARKET_ID = :mv);
   IF (sigs IS NULL OR ARRAY_SIZE(sigs) = 0) THEN
     RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'NO_DATA', 'detail', 'No early-warning signal in the latest run for this filter'));
   END IF;
@@ -603,8 +617,76 @@ BEGIN
     'brand', bv, 'market_id', mv, 'signals', sigs,
     'note', 'DIST_DROP: latest-week distribution share against its last-four-week average; PRICE_RISE: latest-week price '
             || 'index against its last-four-week average. projected_share_pts: the mechanical effect on next L4W share if '
-            || 'the latest week persists; not a forecast. ml_confirmed: the anomaly model also flagged it.',
+            || 'the latest week persists. ml_forecast_*: the Snowflake ML FORECAST of the next 4 weeks (95% range) and its '
+            || 'change vs the last 4 actual weeks; prefer it for the outlook. ml_confirmed: the anomaly model also flagged it.',
     'source', 'SEM.V_TOOL_EARLY_WARNING'));
+EXCEPTION
+  WHEN OTHER THEN
+    RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'TOOL_FAILED', 'sqlcode', SQLCODE, 'detail', LEFT(SQLERRM, 300)));
+END;
+$$;
+
+-- forecast_share: the Snowflake ML forecast of a brand's weekly value share in one market, with its 95% range, the
+-- recent actual weeks, the next-4-week average against the last 4 actual weeks, and the model's holdout accuracy.
+CREATE OR REPLACE PROCEDURE SR_DB.APP.TOOL_FORECAST_SHARE(P_BRAND VARCHAR, P_MARKET VARCHAR)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+  b     VARIANT;
+  m     VARIANT;
+  fc    ARRAY;
+  hist  ARRAY;
+  summ  VARIANT;
+  last4 FLOAT;
+BEGIN
+  CALL SR_DB.APP.SP_RESOLVE('BRAND', :P_BRAND, 'L4W_VS_YA') INTO :b;
+  IF (GET(b, 'status')::VARCHAR <> 'OK') THEN RETURN TO_JSON(OBJECT_INSERT(b, 'error', GET(b, 'status'))); END IF;
+  CALL SR_DB.APP.SP_RESOLVE('MARKET', :P_MARKET, 'L4W_VS_YA') INTO :m;
+  IF (GET(m, 'status')::VARCHAR <> 'OK') THEN RETURN TO_JSON(OBJECT_INSERT(m, 'error', GET(m, 'status'))); END IF;
+  LET bv VARCHAR := GET(b, 'value')::VARCHAR;
+  LET mv VARCHAR := GET(m, 'value')::VARCHAR;
+  SELECT ARRAY_AGG(OBJECT_CONSTRUCT('week', WEEK_END_DATE, 'forecast_share_pct', 100 * FORECAST,
+                                    'lower_pct', 100 * LOWER_BOUND, 'upper_pct', 100 * UPPER_BOUND))
+           WITHIN GROUP (ORDER BY WEEK_END_DATE)
+    INTO :fc
+    FROM SR_DB.SEM.V_TOOL_SHARE_FORECAST WHERE BRAND = :bv AND MARKET_ID = :mv;
+  IF (fc IS NULL OR ARRAY_SIZE(fc) = 0) THEN
+    RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'NO_DATA', 'detail', 'No Snowflake ML forecast for this brand and market'));
+  END IF;
+  SELECT ARRAY_AGG(OBJECT_CONSTRUCT('week', WEEK_END_DATE, 'actual_share_pct', 100 * VALUE_SHARE))
+           WITHIN GROUP (ORDER BY WEEK_END_DATE)
+    INTO :hist
+    FROM (SELECT WEEK_END_DATE, VALUE_SHARE, ROW_NUMBER() OVER (ORDER BY WEEK_END_DATE DESC) AS RN
+          FROM SR_DB.SEM.V_TOOL_SHARE_RECENT WHERE BRAND = :bv AND MARKET_ID = :mv)
+   WHERE RN <= 12;
+  -- the last 4 actual weeks
+  SELECT 100 * AVG(VALUE_SHARE) INTO :last4
+    FROM (SELECT VALUE_SHARE, ROW_NUMBER() OVER (ORDER BY WEEK_END_DATE DESC) AS RN
+          FROM SR_DB.SEM.V_TOOL_SHARE_RECENT WHERE BRAND = :bv AND MARKET_ID = :mv)
+   WHERE RN <= 4;
+  -- next 4 forecast weeks, the end of the horizon and the holdout accuracy
+  SELECT OBJECT_CONSTRUCT(
+           'last_4w_actual_pct', :last4,
+           'next_4w_forecast_pct', 100 * AVG(IFF(RN <= 4, FORECAST, NULL)),
+           'next_4w_lower_pct', 100 * AVG(IFF(RN <= 4, LOWER_BOUND, NULL)),
+           'next_4w_upper_pct', 100 * AVG(IFF(RN <= 4, UPPER_BOUND, NULL)),
+           'next_4w_vs_last_4w_pts', 100 * AVG(IFF(RN <= 4, FORECAST, NULL)) - :last4,
+           'horizon_end_week', MAX(WEEK_END_DATE),
+           'horizon_end_forecast_pct', 100 * MAX(IFF(RN = N, FORECAST, NULL)),
+           'holdout_mape_pct', 100 * MAX(MAPE), 'holdout_mae_pts', 100 * MAX(MAE))
+    INTO :summ
+    FROM (SELECT f.*, ROW_NUMBER() OVER (ORDER BY WEEK_END_DATE) AS RN, COUNT(*) OVER () AS N
+          FROM SR_DB.SEM.V_TOOL_SHARE_FORECAST f WHERE BRAND = :bv AND MARKET_ID = :mv);
+  RETURN TO_JSON(OBJECT_CONSTRUCT(
+    'brand', bv, 'market', GET(m, 'name'), 'summary', summ, 'forecast', fc, 'recent_actuals', hist,
+    'model', 'Snowflake ML FORECAST (SNOWFLAKE.ML.FORECAST), trained on weekly value share since 2020 for every brand '
+             || 'and market; 95% prediction interval; accuracy scored on the last weeks held out of training.',
+    'note', 'Statistical forecast with uncertainty, not a plan or a target. A recovery action is not in it: use '
+            || 'what_if for the effect of an action.',
+    'source', 'SEM.V_TOOL_SHARE_FORECAST'));
 EXCEPTION
   WHEN OTHER THEN
     RETURN TO_JSON(OBJECT_CONSTRUCT('error', 'TOOL_FAILED', 'sqlcode', SQLCODE, 'detail', LEFT(SQLERRM, 300)));

@@ -25,8 +25,8 @@ INK_2, AXIS, SHADE = DEEP, SEA, PALE
 TERMS = [("DIST_PTS", "Distribution"), ("VELOCITY_PTS", "Velocity"), ("PRICE_PTS", "Price"), ("PROMO_PTS", "Promo")]
 
 # Analysis views. Each model has its own palette ink and dash pattern (terracotta stays reserved for losses).
-MODEL_STYLE = {"History": (TEAL, [1, 0]), "ARIMA": (SLATE, [7, 3]), "SARIMA": (GOLD, [3, 3]),
-               "Holt-Winters": (SEA, [10, 3, 2, 3]), "TCN": (DEEP, [1, 3])}
+MODEL_STYLE = {"History": (TEAL, [1, 0]), "Snowflake ML": (DEEP, [6, 2]), "ARIMA": (SLATE, [7, 3]),
+               "SARIMA": (GOLD, [3, 3]), "Holt-Winters": (SEA, [10, 3, 2, 3]), "TCN": (DEEP, [1, 3])}
 SEQ = [MIST, PALE, SEA, TEAL, DEEP]                                # low to high
 DIV = [TERRA, MIST, TEAL]                                          # loss, zero, gain (cells also carry signed labels)
 REGION_TILES = {"North": (1, 0), "West": (0, 1), "East": (2, 1), "South": (1, 2)}   # compass layout (col, row)

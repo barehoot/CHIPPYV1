@@ -202,10 +202,11 @@ STEPS: list[Step] = [
     (10, "FLOW",          "CALL SR_DB.APP.SP_FLOW('{run}')", False),
     (11, "EARLY_WARNING", "CALL SR_DB.APP.SP_EARLY_WARNING('{run}')", False),
     (11, "EW_ML",         "CALL SR_DB.APP.SP_ML_LEVER_ANOMALY('{run}')", False),    # stretch SR-028 (B06)
+    (11, "FORECAST",      "CALL SR_DB.APP.SP_ML_SHARE_FORECAST('{run}')", False),   # Snowflake ML share forecast
     (12, "FACT_PACK",     "CALL SR_DB.APP.SP_BUILD_FACT_PACK('{run}')", True),
     (13, "BRIEF",         "CALL SR_DB.APP.SP_WRITE_BRIEF('{run}')", True),
 ]
-OPTIONAL_COST_STEPS = {"ML_ANOMALY", "TOP_INSIGHTS", "EW_ML"}
+OPTIONAL_COST_STEPS = {"ML_ANOMALY", "TOP_INSIGHTS", "EW_ML", "FORECAST"}
 CREDITS_PER_HOUR = {"X-Small": 1, "Small": 2, "Medium": 4, "Large": 8}
 BUSY_MINUTES = 30
 WEEKS_NEEDED = {"L4W_VS_PP": 8, "L4W_VS_YA": 56, "L12W_VS_YA": 64, "L52W_VS_YA": 104}

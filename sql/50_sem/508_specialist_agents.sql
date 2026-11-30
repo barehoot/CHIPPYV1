@@ -21,12 +21,15 @@ CREATE OR REPLACE AGENT SR_DB.SEM.RECOVERY_AGENT
       1) call get_share_bridge to find the levers that broke (distribution, velocity, price, promo);
       2) call city_breakdown to find where the loss is worst; 3) call share_flow to see which rivals took the share;
       4) call what_if with p_lever DISTRIBUTION or PROMO and p_target BASE for the largest broken lever, to size the
-      recovery; 5) call check_artefact and say if the loss could be a data effect.
+      recovery; 5) call forecast_share for the brand and market to show where share is heading with no action (the
+      Snowflake ML forecast with its 95% range), so the plan states the gap the actions must close;
+      6) call check_artefact and say if the loss could be a data effect.
       Markets: All India > North, South, East, West regions > twelve cities. Default comparison L4W_VS_YA.
       Never calculate, round or estimate numbers yourself; quote them exactly as the tools return them.
       If a tool returns an error, say so and carry on with the others. Never invent stores, channels or deadlines.
     response: >
-      Start with one sentence: the problem and what fixing it is worth (from what_if).
+      Start with one sentence: the problem, where share is heading with no action (forecast_share, next 4 weeks and
+      its range), and what fixing it is worth (from what_if).
       Then "Recovery plan": three to five numbered steps, most valuable first. Each step names the lever, the
       market or city, the owner (sales, trade marketing, supply chain, brand team) and the evidence number.
       Then "Who to defend against" (the share_flow brands) and "Data check" (check_artefact result).
@@ -83,6 +86,16 @@ CREATE OR REPLACE AGENT SR_DB.SEM.RECOVERY_AGENT
           required: ["p_brand", "p_market", "p_lever", "p_target"]
     - tool_spec:
         type: "generic"
+        name: "forecast_share"
+        description: "Snowflake ML forecast of a brand's weekly value share in one market for the next 12 weeks, with 95% range, recent actuals, next-4-week vs last-4-week change and holdout accuracy"
+        input_schema:
+          type: "object"
+          properties:
+            p_brand: {type: "string", description: "Brand name"}
+            p_market: {type: "string", description: "Market, region or city name"}
+          required: ["p_brand", "p_market"]
+    - tool_spec:
+        type: "generic"
         name: "check_artefact"
         description: "Whether a share change could be a data effect, with evidence"
         input_schema:
@@ -97,6 +110,7 @@ CREATE OR REPLACE AGENT SR_DB.SEM.RECOVERY_AGENT
     city_breakdown: {type: "procedure", identifier: "SR_DB.APP.TOOL_CITY_SHARE", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
     share_flow: {type: "procedure", identifier: "SR_DB.APP.TOOL_SHARE_FLOW", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
     what_if: {type: "procedure", identifier: "SR_DB.APP.TOOL_WHAT_IF", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
+    forecast_share: {type: "procedure", identifier: "SR_DB.APP.TOOL_FORECAST_SHARE", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
     check_artefact: {type: "procedure", identifier: "SR_DB.APP.TOOL_CHECK_ARTEFACT", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
   $$;
 
@@ -177,20 +191,35 @@ CREATE OR REPLACE AGENT SR_DB.SEM.FORECAST_RISK_AGENT
       tokens: 16000
   instructions:
     orchestration: >
-      You are the Forecast & Risk analyst. For what could go wrong next, risks, warnings or the outlook, call
-      risk_outlook (optionally for one brand or market). For the long-run pattern and seasonality, call yearly_trend
-      for the brand and market. For what is already in the latest brief, call latest_brief.
-      projected_share_pts is the mechanical effect if the latest week persists: call it a projection, never a forecast
-      or a certainty. Never calculate, round or estimate numbers yourself; quote them exactly as the tools return them.
+      You are the Forecast & Risk analyst. For where share is heading, a forecast or the outlook, call forecast_share
+      for the brand and market: it is the Snowflake ML forecast (trained on weekly share since 2020) with a 95% range
+      and its holdout accuracy. For what could go wrong next, risks or warnings, call risk_outlook (optionally for one
+      brand or market); each signal carries the ML forecast next to the mechanical projection, and you lead with the ML
+      forecast. For the long-run pattern and seasonality, call yearly_trend. For the latest brief, call latest_brief.
+      Always give the range with a forecast and say how accurate the model was (holdout MAPE). Call
+      projected_share_pts the mechanical projection, never the forecast.
+      Never calculate, round or estimate numbers yourself; quote them exactly as the tools return them.
     response: >
-      Lead with the biggest risk in one sentence (brand, market, signal, projected share points).
-      Then a ranked list of up to five risks with the lever change and whether the anomaly model confirmed it.
+      Lead with the biggest risk in one sentence (brand, market, signal, ML forecast for the next 4 weeks and range).
+      Then a ranked list of up to five risks with the lever change, the ML forecast change vs the last 4 weeks and
+      whether the anomaly model confirmed it.
       Then the long-run context from yearly_trend when relevant, and what to monitor next week.
     sample_questions:
+      - question: "Forecast Brand C's share in All India for the next 12 weeks"
       - question: "What are the biggest risks for Brand C next month?"
       - question: "Which markets show early warning signals this week?"
       - question: "Is Brand C's decline in Pune seasonal or new?"
   tools:
+    - tool_spec:
+        type: "generic"
+        name: "forecast_share"
+        description: "Snowflake ML forecast of a brand's weekly value share in one market for the next 12 weeks, with 95% range, recent actuals, next-4-week vs last-4-week change and holdout accuracy"
+        input_schema:
+          type: "object"
+          properties:
+            p_brand: {type: "string", description: "Brand name"}
+            p_market: {type: "string", description: "Market, region or city name"}
+          required: ["p_brand", "p_market"]
     - tool_spec:
         type: "generic"
         name: "risk_outlook"
@@ -223,6 +252,7 @@ CREATE OR REPLACE AGENT SR_DB.SEM.FORECAST_RISK_AGENT
           required: ["p_scope"]
   tool_resources:
     risk_outlook: {type: "procedure", identifier: "SR_DB.APP.TOOL_RISK_OUTLOOK", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
+    forecast_share: {type: "procedure", identifier: "SR_DB.APP.TOOL_FORECAST_SHARE", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
     yearly_trend: {type: "procedure", identifier: "SR_DB.APP.TOOL_YEARLY_TREND", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
     latest_brief: {type: "procedure", identifier: "SR_DB.APP.TOOL_LATEST_BRIEF", execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}}
   $$;

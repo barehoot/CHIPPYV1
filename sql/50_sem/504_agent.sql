@@ -21,11 +21,13 @@ CREATE OR REPLACE AGENT SR_DB.SEM.SHARE_RADAR_AGENT
       For who gained or lost the share, call share_flow. For lever scenarios, call what_if and repeat its assumption.
       For what changed this week, call latest_brief.
       For which cities or regions drove a change, call city_breakdown. For multi-year history, call yearly_trend.
+      For where share is heading (a forecast or outlook), call forecast_share: the Snowflake ML forecast with its 95%
+      range and holdout accuracy. Always give the range and say it is a statistical forecast, not a plan.
       Markets: All India (total) > North, South, East, West regions > twelve cities. Region and city names are markets.
       For any other number use share_analyst. For definitions or method use method_search.
       Never calculate, round or estimate numbers yourself; quote them exactly as tools return them.
       If a tool returns an error or nothing, say so. Never fill the gap. If it returns AMBIGUOUS, ask which of the candidates the user means.
-      If no tool can answer (for example a forecast, or an average of shares across markets), say you cannot answer that and suggest a supported question.
+      If no tool can answer (for example an average of shares across markets), say you cannot answer that and suggest a supported question.
     response: >
       Lead with the answer in one sentence and name the period comparison.
       If check_artefact returns POSSIBLE_DATA_EFFECT, say so in the first sentence.
@@ -122,6 +124,16 @@ CREATE OR REPLACE AGENT SR_DB.SEM.SHARE_RADAR_AGENT
             p_market: {type: "string", description: "Market, region or city name"}
             p_category: {type: "string", description: "Category, or empty for the default category"}
           required: ["p_brand", "p_market", "p_category"]
+    - tool_spec:
+        type: "generic"
+        name: "forecast_share"
+        description: "Snowflake ML forecast of a brand's weekly value share in one market for the next 12 weeks, with 95% range, recent actuals, next-4-week vs last-4-week change and holdout accuracy"
+        input_schema:
+          type: "object"
+          properties:
+            p_brand: {type: "string", description: "Brand name"}
+            p_market: {type: "string", description: "Market, region or city name"}
+          required: ["p_brand", "p_market"]
   tool_resources:
     share_analyst:
       semantic_view: "SR_DB.SEM.SV_SHARE"
@@ -156,6 +168,10 @@ CREATE OR REPLACE AGENT SR_DB.SEM.SHARE_RADAR_AGENT
     yearly_trend:
       type: "procedure"
       identifier: "SR_DB.APP.TOOL_YEARLY_TREND"
+      execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}
+    forecast_share:
+      type: "procedure"
+      identifier: "SR_DB.APP.TOOL_FORECAST_SHARE"
       execution_environment: {type: "warehouse", warehouse: "SR_WH_XS"}
   $$;
 

@@ -387,6 +387,21 @@ def trend(market_id: str, category: str, brand: str, weeks: int = 104) -> pd.Dat
                (market_id, category, brand, filters().as_of, weeks))
 
 
+@st.cache_data(ttl=TTL_S, show_spinner=False)
+def ml_share_forecast(market_id: str, category: str, brand: str) -> pd.DataFrame:
+    """The Snowflake ML FORECAST (30_ml/304) of the brand's weekly value share in one market, from the newest run that
+    has one: forecast and 95% bounds in %, with the series' holdout MAPE (%) and MAE (pts). Empty when not trained."""
+    return q("""WITH r AS (SELECT f.RUN_ID FROM SR_DB.APP.SHARE_FORECAST f JOIN SR_DB.OPS.RUN_LOG l ON l.RUN_ID = f.RUN_ID
+                           GROUP BY f.RUN_ID ORDER BY MAX(l.STARTED_AT) DESC LIMIT 1)
+                SELECT f.WEEK_END_DATE, 100 * f.FORECAST AS MEAN, 100 * f.LOWER_BOUND AS LO95, 100 * f.UPPER_BOUND AS HI95,
+                       100 * e.MAPE AS MAPE_PCT, 100 * e.MAE AS MAE_PTS
+                FROM SR_DB.APP.SHARE_FORECAST f JOIN r ON r.RUN_ID = f.RUN_ID
+                LEFT JOIN SR_DB.APP.SHARE_FORECAST_EVAL e ON e.RUN_ID = f.RUN_ID AND e.MARKET_ID = f.MARKET_ID
+                                                         AND e.BRAND = f.BRAND
+                WHERE f.MARKET_ID = ? AND f.CATEGORY = ? AND f.BRAND = ?
+                ORDER BY f.WEEK_END_DATE""", [market_id, category, brand])
+
+
 def what_if(shift_id: str, lever: str, target: str) -> dict:
     r = session().call("SR_DB.APP.SP_WHAT_IF", shift_id, lever, target)
     return r if isinstance(r, dict) else json.loads(r)
