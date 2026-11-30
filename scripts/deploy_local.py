@@ -25,7 +25,8 @@ APPS = [  # (object, main file, owner role, title)
     ("SR_DB.APP.CHIPPY", "streamlit_app.py", "SR_UI", "Chippy"),
     ("SR_DB.APP.CHIPPY_ADMIN", "admin_app.py", "SR_APP", "Chippy admin"),
 ]
-APP_FILES = ["environment.yml", "pyproject.toml", ".streamlit/config.toml", "pages/*.py", "sr_ui/*.py"]
+APP_FILES = ["environment.yml", "pyproject.toml", ".streamlit/config.toml", "pages/*.py", "sr_ui/*.py",
+             "sr_ui/*.css", "sr_ui/*.json", "sr_ui/**/*.png"]   # styles, map and mascot/brand images the UI loads
 
 
 def plan(with_data: bool = False) -> list[tuple[str, str]]:
