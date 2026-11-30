@@ -90,18 +90,36 @@ _F_KEYS = ("sr_f_week", "sr_f_cat", "sr_f_mfr", "sr_f_brand", "sr_f_market", "sr
 class Filters:
     as_of: str              # ISO week-end date the analysis looks back from (never after AS_OF_WEEK_END)
     category: str
-    manufacturer: str | None
-    brand: str | None
+    manufacturers: tuple[str, ...]   # companies chosen; empty = all companies
+    brands: tuple[str, ...]          # brands chosen; empty = all brands
     market_id: str          # TOTAL, a region or a city
     weeks: int              # analysis period
+
+    @property
+    def manufacturer(self) -> str | None:
+        """The company when exactly one is chosen, else None (all, or several)."""
+        return self.manufacturers[0] if len(self.manufacturers) == 1 else None
+
+    @property
+    def brand(self) -> str | None:
+        """The brand when exactly one is chosen, else None (all, or several)."""
+        return self.brands[0] if len(self.brands) == 1 else None
+
+
+def _as_tuple(v) -> tuple[str, ...]:
+    """A stored company or brand choice as a tuple: a list from the multiselect, or a single name from an older
+    session ('' and None mean all)."""
+    if v is None or v == "":
+        return ()
+    return tuple(str(x) for x in v) if isinstance(v, (list, tuple)) else (str(v),)
 
 
 def filters() -> Filters:
     ss = st.session_state
     week = ss.get("sr_f_week") or str(cfg("AS_OF_WEEK_END"))
     return Filters(as_of=str(week), category=ss.get("sr_f_cat") or str(cfg("SCOPE_CATEGORY")),
-                   manufacturer=ss.get("sr_f_mfr", cfg("FOCUS_MANUFACTURER")) or None,
-                   brand=ss.get("sr_f_brand") or None,
+                   manufacturers=_as_tuple(ss.get("sr_f_mfr", cfg("FOCUS_MANUFACTURER"))),
+                   brands=_as_tuple(ss.get("sr_f_brand")),
                    market_id=ss.get("sr_f_market") or str(cfg("SCOPE_PARENT_MARKET")),
                    weeks=int(ss.get("sr_f_period") or 4))
 
@@ -110,7 +128,7 @@ def filters_active() -> bool:
     """True when the viewer moved any filter away from the configured scope."""
     f = filters()
     return (f.as_of != str(cfg("AS_OF_WEEK_END")) or f.category != str(cfg("SCOPE_CATEGORY"))
-            or f.manufacturer != (cfg("FOCUS_MANUFACTURER") or None) or f.brand is not None
+            or f.manufacturers != _as_tuple(cfg("FOCUS_MANUFACTURER")) or bool(f.brands)
             or f.market_id != str(cfg("SCOPE_PARENT_MARKET")))
 
 
@@ -262,14 +280,15 @@ def _shifts(run_id: str) -> pd.DataFrame:
 
 
 def shifts(run_id: str) -> pd.DataFrame:
-    """The run's ranked shifts, narrowed by the sidebar filters the viewer set (company, brand, market and the
+    """The run's ranked shifts, narrowed by the sidebar filters the viewer set (companies, brands, market and the
     markets under it). Untouched filters narrow nothing, so the default view is every shift of the run."""
     df = _shifts(run_id)
     ss = st.session_state
-    if ss.get("sr_f_mfr"):
-        df = df[df.MANUFACTURER == ss["sr_f_mfr"]]
-    if ss.get("sr_f_brand"):
-        df = df[df.BRAND == ss["sr_f_brand"]]
+    mfrs, brands = _as_tuple(ss.get("sr_f_mfr")), _as_tuple(ss.get("sr_f_brand"))
+    if mfrs:
+        df = df[df.MANUFACTURER.isin(mfrs)]
+    if brands:
+        df = df[df.BRAND.isin(brands)]
     m = ss.get("sr_f_market")
     if m and m != str(cfg("SCOPE_PARENT_MARKET")):
         tree = market_tree()
@@ -485,16 +504,19 @@ def brand_panel(category: str, weeks: int = 104) -> pd.DataFrame:
                 FROM b ORDER BY WEEK_END_DATE, RETAILER, BRAND""", tuple([*binds, category, a, weeks, a]))
 
 
-def share_report(category: str, weeks: int = 4, compare: str = "previous", retailer: str | None = None) -> pd.DataFrame:
+def share_report(category: str, weeks: int = 4, compare: str = "previous", retailer: str | None = None,
+                 measure: str = "value") -> pd.DataFrame:
     """The competitive share report, all in SQL: every brand's value share, change, rank and rank change, value sales
     and growth, mean ACV, value-weighted price index, velocity (units per store per week), share of distribution points
     (ACV x SKUs) and fair-share index, for the N weeks up to the filter week against the N before ("previous") or the
-    same weeks a year ago ("year_ago"), across the filtered market's regions or cities, or one of them."""
+    same weeks a year ago ("year_ago"), across the filtered market's regions or cities, or one of them.
+    measure="volume" bases share and rank on volume sales instead of value (SALES and growth stay value)."""
     off = weeks if compare == "previous" else 52
     cond, binds = _children_clause("s")
     a = filters().as_of
     return _qc(f"""WITH b AS (SELECT s.WEEK_END_DATE, s.MARKET_ID, s.MANUFACTURER, s.BRAND,
                                   SUM(s.VALUE_SALES) AS VALUE_SALES, SUM(s.UNIT_SALES) AS UNIT_SALES,
+                                  SUM(IFF(? = 'volume', s.VOLUME_SALES, s.VALUE_SALES)) AS BASE,
                                   MAX(s.ACV_DIST_PCT) AS ACV, MAX(s.STORES_SELLING) AS STORES,
                                   COUNT_IF(s.VALUE_SALES > 0) AS SKUS,
                                   CASE WHEN s.WEEK_END_DATE > DATEADD(week, -?, TRY_TO_DATE(?)) THEN 'NOW'
@@ -509,14 +531,14 @@ def share_report(category: str, weeks: int = 4, compare: str = "previous", retai
                                            / NULLIF(SUM(UNIT_SALES) OVER (PARTITION BY WEEK_END_DATE, MARKET_ID), 0), 0)
                                   AS PRICE_INDEX
                            FROM b WHERE P IS NOT NULL),
-                     g AS (SELECT BRAND, MANUFACTURER, P, SUM(VALUE_SALES) AS SALES, AVG(ACV) AS ACV,
+                     g AS (SELECT BRAND, MANUFACTURER, P, SUM(VALUE_SALES) AS SALES, SUM(BASE) AS BASE, AVG(ACV) AS ACV,
                                   SUM(ACV * SKUS) AS TDP, AVG(UNIT_SALES / NULLIF(STORES, 0)) AS VELOCITY,
                                   SUM(PRICE_INDEX * VALUE_SALES) / NULLIF(SUM(IFF(PRICE_INDEX IS NULL, 0, VALUE_SALES)), 0)
                                   AS PRICE_INDEX
                            FROM x GROUP BY BRAND, MANUFACTURER, P),
-                     r AS (SELECT g.*, 100 * SALES / NULLIF(SUM(SALES) OVER (PARTITION BY P), 0) AS SHARE,
+                     r AS (SELECT g.*, 100 * BASE / NULLIF(SUM(BASE) OVER (PARTITION BY P), 0) AS SHARE,
                                   100 * TDP / NULLIF(SUM(TDP) OVER (PARTITION BY P), 0) AS TDP_SHARE,
-                                  RANK() OVER (PARTITION BY P ORDER BY SALES DESC) AS RNK
+                                  RANK() OVER (PARTITION BY P ORDER BY BASE DESC) AS RNK
                            FROM g)
                 SELECT n.BRAND, n.MANUFACTURER, n.SALES, n.ACV, n.TDP, n.VELOCITY, n.PRICE_INDEX, n.SHARE, n.TDP_SHARE,
                        n.RNK AS RANK, o.SHARE AS SHARE_BEFORE, o.SALES AS SALES_BEFORE, o.RNK AS RANK_BEFORE,
@@ -525,7 +547,73 @@ def share_report(category: str, weeks: int = 4, compare: str = "previous", retai
                        100 * n.SHARE / NULLIF(n.TDP_SHARE, 0) AS FAIR_SHARE_INDEX
                 FROM r n LEFT JOIN r o ON o.BRAND = n.BRAND AND o.MANUFACTURER = n.MANUFACTURER AND o.P = 'BEFORE'
                 WHERE n.P = 'NOW' ORDER BY RANK, n.BRAND""",
-               tuple([weeks, a, off + weeks, a, off, a, *binds, category, a, retailer, retailer]))
+               tuple([measure, weeks, a, off + weeks, a, off, a, *binds, category, a, retailer, retailer]))
+
+
+# ---- Competitive View (cached; SELECT only, on the same APP.V_UI_SKU_WEEK and APP.V_UI_SHARE_WEEK views) -------------
+
+@st.cache_data(ttl=TTL_S, show_spinner=False)
+def competitive_share_week(category: str, weeks: int = 52, measure: str = "value") -> pd.DataFrame:
+    """Weekly share of every brand in the category, all retailers combined, last N weeks: value share, or volume share
+    with measure="volume" (the Competitive View trend)."""
+    return q("""WITH w AS (SELECT MAX(WEEK_END_DATE) AS MX FROM SR_DB.APP.V_UI_SKU_WEEK),
+                     b AS (SELECT s.WEEK_END_DATE, s.MANUFACTURER, s.BRAND,
+                                  SUM(IFF(? = 'volume', s.VOLUME_SALES, s.VALUE_SALES)) AS BASE
+                           FROM SR_DB.APP.V_UI_SKU_WEEK s, w
+                           WHERE s.MARKET_LEVEL = 'RETAILER' AND s.CATEGORY = ?
+                             AND s.WEEK_END_DATE > DATEADD(week, -?, w.MX)
+                           GROUP BY s.WEEK_END_DATE, s.MANUFACTURER, s.BRAND)
+                SELECT WEEK_END_DATE, MANUFACTURER, BRAND,
+                       100 * BASE / NULLIF(SUM(BASE) OVER (PARTITION BY WEEK_END_DATE), 0) AS SHARE_PCT
+                FROM b ORDER BY WEEK_END_DATE, BRAND""", [measure, category, weeks])
+
+
+@st.cache_data(ttl=TTL_S, show_spinner=False)
+def competitive_regions(category: str, weeks: int = 4, compare: str = "previous", measure: str = "value") -> pd.DataFrame:
+    """Per retailer market and brand: share of that retailer's category (value, or volume) in the last N weeks and the
+    comparison period, its change, mean ACV and velocity (units per store per week), all in SQL (the Competitive View
+    regional heatmap and opportunity list)."""
+    off = weeks if compare == "previous" else 52
+    return q("""WITH w AS (SELECT MAX(WEEK_END_DATE) AS MX FROM SR_DB.APP.V_UI_SKU_WEEK),
+                     b AS (SELECT s.WEEK_END_DATE, s.REGION, s.RETAILER, s.MARKET_ID, s.MANUFACTURER, s.BRAND,
+                                  SUM(IFF(? = 'volume', s.VOLUME_SALES, s.VALUE_SALES)) AS BASE,
+                                  SUM(s.UNIT_SALES) AS UNIT_SALES, MAX(s.ACV_DIST_PCT) AS ACV,
+                                  MAX(s.STORES_SELLING) AS STORES,
+                                  CASE WHEN s.WEEK_END_DATE > DATEADD(week, -?, w.MX) THEN 'NOW'
+                                       WHEN s.WEEK_END_DATE > DATEADD(week, -?, w.MX)
+                                        AND s.WEEK_END_DATE <= DATEADD(week, -?, w.MX) THEN 'BEFORE' END AS P
+                           FROM SR_DB.APP.V_UI_SKU_WEEK s, w
+                           WHERE s.MARKET_LEVEL = 'RETAILER' AND s.CATEGORY = ?
+                           GROUP BY s.WEEK_END_DATE, s.REGION, s.RETAILER, s.MARKET_ID, s.MANUFACTURER, s.BRAND, w.MX),
+                     g AS (SELECT REGION, RETAILER, MARKET_ID, MANUFACTURER, BRAND, P, SUM(BASE) AS BASE,
+                                  AVG(ACV) AS ACV, AVG(UNIT_SALES / NULLIF(STORES, 0)) AS VELOCITY
+                           FROM b WHERE P IS NOT NULL GROUP BY REGION, RETAILER, MARKET_ID, MANUFACTURER, BRAND, P),
+                     r AS (SELECT g.*, 100 * BASE / NULLIF(SUM(BASE) OVER (PARTITION BY MARKET_ID, P), 0) AS SHARE
+                           FROM g)
+                SELECT n.REGION, n.RETAILER, n.MARKET_ID, n.MANUFACTURER, n.BRAND, n.SHARE, o.SHARE AS SHARE_BEFORE,
+                       n.SHARE - o.SHARE AS SHARE_CHG_PTS, n.ACV, n.VELOCITY
+                FROM r n LEFT JOIN r o ON o.MARKET_ID = n.MARKET_ID AND o.BRAND = n.BRAND
+                                      AND o.MANUFACTURER = n.MANUFACTURER AND o.P = 'BEFORE'
+                WHERE n.P = 'NOW' ORDER BY n.REGION, n.RETAILER, n.BRAND""",
+             [measure, weeks, off + weeks, off, category])
+
+
+@st.cache_data(ttl=TTL_S, show_spinner=False)
+def promo_index(market_id: str, category: str, weeks: int = 4, compare: str = "previous") -> pd.DataFrame:
+    """Each brand's mean promo index (its promoted-over-base sales ratio against the category's; 1 = in line with the
+    category) in the last N weeks and the comparison period, from the stored weekly index (one market; there is no
+    retailer split for this lever)."""
+    off = weeks if compare == "previous" else 52
+    return q("""WITH w AS (SELECT MAX(WEEK_END_DATE) AS MX FROM SR_DB.APP.V_UI_SHARE_WEEK
+                           WHERE MARKET_ID = ? AND CATEGORY = ?)
+                SELECT s.BRAND, s.MANUFACTURER,
+                       AVG(IFF(s.WEEK_END_DATE > DATEADD(week, -?, w.MX), s.PROMO_INDEX, NULL)) AS PROMO_INDEX,
+                       AVG(IFF(s.WEEK_END_DATE > DATEADD(week, -?, w.MX) AND s.WEEK_END_DATE <= DATEADD(week, -?, w.MX),
+                               s.PROMO_INDEX, NULL)) AS PROMO_INDEX_BEFORE
+                FROM SR_DB.APP.V_UI_SHARE_WEEK s, w
+                WHERE s.MARKET_ID = ? AND s.CATEGORY = ? AND s.WEEK_END_DATE > DATEADD(week, -?, w.MX)
+                GROUP BY s.BRAND, s.MANUFACTURER ORDER BY s.BRAND""",
+             [market_id, category, weeks, off + weeks, off, market_id, category, off + weeks])
 
 
 def brand_snapshot(market_id: str, category: str, weeks: int) -> pd.DataFrame:
